@@ -88,6 +88,12 @@ details summary{font-weight:600}
   <div class="mut" id="shareTxt" style="margin-top:4px"></div>
   <div class="mut" id="stats" style="margin:6px 0"></div>
   <table><thead><tr><th>Time</th><th>Mkt</th><th>Side</th><th>Paid</th><th>Fair</th><th>Result</th></tr></thead><tbody id="logBody"></tbody></table>
+  <div class="row" style="margin-top:8px">
+    <button class="btn" id="prevPg">◀ Newer</button>
+    <span class="mut" id="pgTxt" style="text-align:center">–</span>
+    <button class="btn" id="nextPg">Older ▶</button>
+  </div>
+  <div class="seg" id="sizeSeg" style="margin:8px 0 0"><button data-s="25">25</button><button data-s="50">50</button><button data-s="100">100</button><button data-s="0">ALL</button></div>
   <div class="row" style="margin-top:10px;flex-wrap:wrap;justify-content:flex-start;gap:6px">
     <button class="btn" id="sound">🔔 Enable alerts</button>
     <button class="btn" id="exportBtn">Export CSV</button>
@@ -134,6 +140,7 @@ let box = null;
 let win = { start:null, open:null, approx:true };
 let asks = { up:null, dn:null, src:'manual' };
 let log = store.get('log', []);
+let logPage = 0, pageSize = store.get('pageSize', 25);
 let audioCtx = null, wakeLock = null;
 const tokenCache = {};
 let rsiCloses = { 1:[], 5:[], 15:[] };
@@ -402,8 +409,17 @@ function renderLog(){
     $('stats').innerHTML = 'Win rate <b>' + Math.round(pw*100) + '%</b> vs breakeven <b>' + Math.round(avgAsk*100) + '%</b> · P&amp;L <b style="color:' +
       (pnl >= 0 ? 'var(--up)' : 'var(--dn)') + '">' + (pnl >= 0 ? '+' : '') + Math.round(pnl*100) + '¢/share</b> over ' + paid.length + ' priced calls';
   } else $('stats').textContent = 'Enter Polymarket prices so P&L can be tracked — win rate alone means nothing.';
-  $('logBody').innerHTML = log.slice(0, 25).map(x => {
-    const t = new Date(x.start*1000).toLocaleTimeString([], { hour:'numeric', minute:'2-digit' });
+  const size = pageSize > 0 ? pageSize : Math.max(1, log.length);
+  const pages = Math.max(1, Math.ceil(log.length/size));
+  logPage = Math.min(Math.max(0, logPage), pages - 1);
+  $('pgTxt').textContent = 'Page ' + (logPage + 1) + ' of ' + pages + ' · ' + log.length + ' calls';
+  $('prevPg').disabled = logPage === 0; $('prevPg').style.opacity = logPage === 0 ? .4 : 1;
+  $('nextPg').disabled = logPage >= pages - 1; $('nextPg').style.opacity = logPage >= pages - 1 ? .4 : 1;
+  [...$('sizeSeg').children].forEach(b => b.className = (+b.dataset.s === pageSize) ? 'on' : '');
+  $('logBody').innerHTML = log.slice(logPage*size, logPage*size + size).map(x => {
+    const d = new Date(x.start*1000);
+    const day = d.toDateString() === new Date().toDateString() ? '' : (d.getMonth() + 1) + '/' + d.getDate() + ' ';
+    const t = day + d.toLocaleTimeString([], { hour:'numeric', minute:'2-digit' });
     const col = x.result === 'win' ? 'ok' : x.result === 'loss' ? '' : 'no';
     const res = x.result ? x.result.toUpperCase() : (Date.now()/1000 > x.end ? 'scoring…' : 'live');
     return '<tr><td>' + t + '</td><td>' + x.mode + 'm</td><td style="color:' + (x.side === 'up' ? 'var(--up)' : 'var(--dn)') + '">' +
@@ -500,6 +516,7 @@ function drawRsi(){
 
 /* ---------- render loop ---------- */
 let lastScore = 0, alertKey = null;
+let lockedCall = store.get('lockedCall', null);
 function render(){
   const r = evaluate();
   if(!r){ return; }
@@ -512,27 +529,38 @@ function render(){
   $('boxTxt').textContent = !box ? '–' : r.boxDir === 'in' ? 'inside' : r.boxDir === 'up' ? 'breakout ↑' : 'breakout ↓';
   $('askSrc').textContent = asks.src;
 
-  [...$('meter').children].forEach((p, i) => p.className = 'pip' + (i < r.score ? ' ' + r.side : ''));
-  const S = r.side === 'up' ? 'UP' : 'DOWN';
+  /* ---- LOCK: the first 5/5 in a window is THE call. It never flips after that. ---- */
+  const key = mode + '-' + win.start;
+  if(r.score === 5 && !(lockedCall && lockedCall.key === key)){
+    lockedCall = { key, side:r.side, open:win.open, ask:r.ask, fair:r.pSide, edge:r.edge, left:Math.round(r.left) };
+    store.set('lockedCall', lockedCall);
+    if(alertKey !== key){ alertKey = key; beep(); $('sigCard').classList.remove('flash'); void $('sigCard').offsetWidth; $('sigCard').classList.add('flash'); }
+    if(logCall(r)) renderLog();
+  }
+  const L = (lockedCall && lockedCall.key === key) ? lockedCall : null;
+  if(L && L.ask == null && r.side === L.side && r.ask != null){ L.ask = r.ask; L.edge = r.edge; store.set('lockedCall', L); }
+  if(L && r.side === L.side) fillAsk(r); // only ever fill the price of the LOCKED side
+
   const sig = $('sig');
-  if(r.score === 5){
-    if(r.edge == null){ sig.textContent = 'BUY ' + S + ' · 5/5'; sig.className = 'sig ' + r.side; }
-    else if(r.edge >= CFG.edgeMin){ sig.textContent = '★ PREMIUM BUY ' + S; sig.className = 'sig edge ' + r.side; }
-    else { sig.textContent = '5/5 ' + S + ' · NO EDGE – SKIP'; sig.className = 'sig skip'; }
-  } else { sig.textContent = r.score + '/5 · WAIT (' + S + ' side)'; sig.className = 'sig'; }
-  $('edgeTxt').textContent = r.edge == null
-    ? 'Fair price for ' + S + ': ' + cents(r.pSide) + ' · enter the app price for the edge check'
-    : 'Fair ' + cents(r.pSide) + ' vs price ' + cents(r.ask) + ' → edge ' + (r.edge >= 0 ? '+' : '') + Math.round(r.edge*100) + '¢';
+  if(L){
+    const LS = L.side === 'up' ? 'UP' : 'DOWN';
+    const holding = L.side === 'up' ? lastPrice >= win.open : lastPrice < win.open;
+    [...$('meter').children].forEach((p, i) => p.className = 'pip' + (r.side === L.side && i < r.score ? ' ' + L.side : ''));
+    sig.textContent = '🔒 ' + LS + ' LOCKED · ' + (holding ? 'holding ✔' : 'AT RISK ⚠');
+    sig.className = 'sig ' + (L.edge != null && L.edge >= CFG.edgeMin ? 'edge ' : '') + L.side;
+    $('edgeTxt').textContent = 'Called at ' + fmtT(L.left) + ' left · price then ' + cents(L.ask) + ' · fair then ' + cents(L.fair) +
+      (L.edge != null && L.edge < CFG.edgeMin ? ' · no edge at call — skip if not in yet' : '') + ' · stays locked until settle';
+  } else {
+    [...$('meter').children].forEach((p, i) => p.className = 'pip' + (i < r.score ? ' ' + r.side : ''));
+    const S = r.side === 'up' ? 'UP' : 'DOWN';
+    sig.textContent = r.score + '/5 · WAIT (' + S + ' side)'; sig.className = 'sig';
+    $('edgeTxt').textContent = r.edge == null
+      ? 'Fair price for ' + S + ': ' + cents(r.pSide) + ' · enter the app price for the edge check'
+      : 'Fair ' + cents(r.pSide) + ' vs price ' + cents(r.ask) + ' → edge ' + (r.edge >= 0 ? '+' : '') + Math.round(r.edge*100) + '¢';
+  }
 
   $('checks').innerHTML = r.checks.map(c =>
     '<div><span class="' + (c.pass ? 'ok' : 'no') + '">' + (c.pass ? '✔' : '○') + ' ' + c.name + '</span><span class="mut">' + c.info + '</span></div>').join('');
-
-  if(r.score === 5 && lastScore < 5){
-    const k = mode + '-' + win.start;
-    if(alertKey !== k){ alertKey = k; beep(); $('sigCard').classList.remove('flash'); void $('sigCard').offsetWidth; $('sigCard').classList.add('flash'); }
-    if(logCall(r)) renderLog();
-  }
-  if(r.score === 5) fillAsk(r);
   lastScore = r.score;
   drawChart(r);
   drawRsi();
@@ -572,6 +600,9 @@ $('exportBtn').onclick = async () => {
   const ta = $('csvOut'); ta.style.display = 'block'; ta.value = csv;
   try{ await navigator.clipboard.writeText(csv); $('exportBtn').textContent = 'Copied ✔'; }catch(e){ ta.select(); $('exportBtn').textContent = 'Select & copy below'; }
 };
+$('prevPg').onclick = () => { logPage--; renderLog(); };
+$('nextPg').onclick = () => { logPage++; renderLog(); };
+[...$('sizeSeg').children].forEach(b => b.onclick = () => { pageSize = +b.dataset.s; store.set('pageSize', pageSize); logPage = 0; renderLog(); });
 $('clearBtn').onclick = () => { if(viewing) return; if(confirm('Clear the whole call log?')){ log = []; saveLog(); renderLog(); } };
 
 /* ---------- start ---------- */
